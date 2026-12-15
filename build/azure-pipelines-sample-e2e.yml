@@ -1,0 +1,115 @@
+# Manual, from the protected main branch only. See docs/maintenance-lab.md
+# for mandatory checks on resources (YAML conditions are not a security boundary).
+trigger: none
+pr: none
+
+parameters:
+- name: prNumber
+  type: string
+  default: '0'
+- name: reviewedSha
+  type: string
+  default: 'unset'
+
+pool:
+  vmImage: ubuntu-24.04
+
+variables:
+  PR_NUMBER: ${{ parameters.prNumber }}
+  REVIEWED_SHA: ${{ parameters.reviewedSha }}
+
+stages:
+- stage: Bind
+  condition: and(succeeded(), eq(variables['Build.SourceBranch'], 'refs/heads/main'), eq(variables['Build.Reason'], 'Manual'))
+  jobs:
+  - job: Status
+    variables:
+    - group: maintenance-live-status
+    steps:
+    - checkout: self
+      persistCredentials: false
+    - bash: node build/live-gate.mjs pending
+      name: target
+      env:
+        STATUS_APP_ID: $(status-app-id)
+        STATUS_APP_KEY_BASE64: $(status-app-key-base64)
+
+- stage: Live
+  dependsOn: Bind
+  jobs:
+  - ${{ each major in split('20,22,24', ',') }}:
+    - deployment: Node${{ major }}
+      environment: maintenance-live
+      timeoutInMinutes: 45
+      variables:
+      - group: maintenance-live-lab
+      strategy:
+        runOnce:
+          deploy:
+            steps:
+            - download: none
+            - checkout: self
+              persistCredentials: false
+            - bash: node build/live-driver.mjs --init
+              env:
+                NODE_MAJOR: '${{ major }}'
+            - bash: |
+                set -euo pipefail
+                node build/live-gate.mjs verify
+                source_dir="$(Agent.TempDirectory)/candidate"
+                git init -q "$source_dir"
+                git -C "$source_dir" fetch -q --depth=1 "https://github.com/$BUILD_REPOSITORY_NAME.git" "refs/pull/$PR_NUMBER/head"
+                test "$(git -C "$source_dir" rev-parse FETCH_HEAD)" = "$REVIEWED_SHA"
+                git -C "$source_dir" checkout -q --detach FETCH_HEAD
+                # No host volumes, tokens, secrets, or credentialed package feeds at build time.
+                # Never relay candidate-controlled build output to the pipeline command parser.
+                docker build --build-arg NODE_MAJOR="$NODE_MAJOR" -t maintenance-live \
+                  -f build/live.Dockerfile "$source_dir" >/dev/null 2>&1 || { echo "Sample image build failed"; exit 1; }
+                command -v chromedriver >/dev/null
+                node build/live-gate.mjs verify
+              displayName: Verify approved head and build isolated samples
+              env:
+                NODE_MAJOR: '${{ major }}'
+                LAB_REVIEWERS: $(lab-reviewers)
+            - bash: node build/live-driver.mjs
+              displayName: Isolated delegated browser scenarios
+              env:
+                NODE_MAJOR: '${{ major }}'
+                LAB_TENANT_ID: $(lab-tenant-id)
+                LAB_CLIENT_ID: $(lab-client-id)
+                LAB_CLIENT_SECRET: $(lab-client-secret)
+                LAB_USER_OID: $(lab-user-oid)
+                LAB_USERNAME: $(lab-username)
+                LAB_PASSWORD: $(lab-password)
+                LAB_MEMBER_GROUP: $(lab-member-group)
+                LAB_ADMIN_GROUP: $(lab-admin-group)
+            - task: PublishTestResults@2
+              condition: always()
+              inputs:
+                testResultsFormat: JUnit
+                testResultsFiles: '$(Agent.TempDirectory)/live-results-${{ major }}/results.xml'
+                testRunTitle: 'Protected live / Node ${{ major }} / $(REVIEWED_SHA)'
+                failTaskOnFailedTests: true
+                failTaskOnFailureToPublishResults: true
+                failTaskOnMissingResultsFile: true
+                publishRunAttachments: false
+
+- stage: Terminal
+  dependsOn: [Bind, Live]
+  condition: and(always(), eq(dependencies.Bind.outputs['Status.target.bound'], 'yes'))
+  variables:
+    liveOutcome: $[ dependencies.Live.result ]
+  jobs:
+  - job: Report
+    condition: always()
+    variables:
+    - group: maintenance-live-status
+    steps:
+    - checkout: self
+      persistCredentials: false
+    - bash: node build/live-gate.mjs finish
+      condition: always()
+      env:
+        STATUS_APP_ID: $(status-app-id)
+        STATUS_APP_KEY_BASE64: $(status-app-key-base64)
+        LIVE_RESULT: $(liveOutcome)

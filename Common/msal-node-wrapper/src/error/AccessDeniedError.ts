@@ -23,12 +23,14 @@ export const AccessDeniedErrorMessage = {
  * Error thrown when the user is not authorized to access a route
  */
 export class AccessDeniedError extends AuthError {
+    readonly status: number;
     route?: string;
     account?: AccountInfo;
 
     constructor(errorCode: string, errorMessage?: string, route?: string, account?: AccountInfo) {
         super(errorCode, errorMessage);
         this.name = "AccessDeniedError";
+        this.status = Number(errorCode);
         this.route = route;
         this.account = account;
         

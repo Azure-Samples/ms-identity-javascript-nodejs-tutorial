@@ -1,0 +1,190 @@
+name: MSAL dependency maintenance
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: Publication boundary
+        type: choice
+        options: [upstream, fork-test]
+        required: true
+
+permissions:
+  contents: read
+  pull-requests: read
+
+concurrency:
+  group: msal-maintenance-${{ github.repository_id }}
+  cancel-in-progress: false
+
+env:
+  MAINTENANCE_PLAN: ${{ github.workspace }}/../plan.json
+
+jobs:
+  candidate:
+    if: >-
+      github.ref == 'refs/heads/main' && github.event.repository.default_branch == 'main' &&
+      ((inputs.mode == 'upstream' && github.repository == 'Azure-Samples/ms-identity-javascript-nodejs-tutorial' && github.repository_id == '310706878' && !github.event.repository.fork) ||
+       (inputs.mode == 'fork-test' && github.repository == 'hossnrabbit/ms-identity-javascript-nodejs-tutorial' && github.repository_id == '1498175422' && github.event.repository.fork))
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    outputs:
+      status: ${{ steps.plan.outputs.status }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
+        with:
+          node-version: 22.x
+          package-manager-cache: false
+      - id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PROTECTED: ${{ github.ref_protected }}
+        run: |
+          bash scripts/maintenance/test-patch.sh
+          node scripts/maintenance/cli.mjs plan
+          status=$(jq -er .status "$MAINTENANCE_PLAN")
+          case "$status" in update|skip) ;; *) echo 'Planning blocked; publication disabled.'; exit 1 ;; esac
+          if [ "$status" = update ] && [ "$PROTECTED" != true ]; then
+            echo 'Publication blocked: protect the reviewed default branch first.' >&2
+            exit 1
+          fi
+          echo "status=$status" >> "$GITHUB_OUTPUT"
+          echo "Planner: $status at $GITHUB_SHA" >> "$GITHUB_STEP_SUMMARY"
+      - if: steps.plan.outputs.status == 'update'
+        run: |
+          node scripts/maintenance/cli.mjs apply
+          node scripts/maintenance/cli.mjs validate
+          mkdir "$RUNNER_TEMP/candidate"
+          git diff --binary --output="$RUNNER_TEMP/candidate/candidate.patch" HEAD
+          cp "$MAINTENANCE_PLAN" "$RUNNER_TEMP/candidate/plan.json"
+      - if: steps.plan.outputs.status == 'update'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: candidate
+          path: ${{ runner.temp }}/candidate
+          if-no-files-found: error
+          retention-days: 7
+      - if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: planner-evidence
+          path: ${{ env.MAINTENANCE_PLAN }}
+          if-no-files-found: warn
+          retention-days: 7
+
+  validate:
+    needs: candidate
+    if: needs.candidate.outputs.status == 'update'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        node: [20.x, 22.x, 24.x]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
+        with:
+          node-version: ${{ matrix.node }}
+          package-manager-cache: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: candidate
+          path: ${{ runner.temp }}/candidate
+      - run: |
+          bash scripts/maintenance/apply-patch.sh "$RUNNER_TEMP/candidate/candidate.patch"
+          cp "$RUNNER_TEMP/candidate/plan.json" "$MAINTENANCE_PLAN"
+          node scripts/maintenance/cli.mjs validate
+          TEST_COMMIT="$GITHUB_SHA" node .github/scripts/sample-ci.mjs
+      - if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: candidate-results-${{ matrix.node }}
+          path: sample-results/*.json
+          if-no-files-found: warn
+          retention-days: 7
+
+  publish:
+    needs: validate
+    if: github.ref_protected
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: maintenance-publisher
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
+        with:
+          node-version: 22.x
+          package-manager-cache: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: candidate
+          path: ${{ runner.temp }}/candidate
+      - name: Recheck trusted base, release evidence and overlapping PRs
+        id: verify
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          test "$(git ls-remote origin refs/heads/main | cut -f1)" = "$GITHUB_SHA"
+          node scripts/maintenance/cli.mjs plan
+          if [ "$(jq -er .status "$MAINTENANCE_PLAN")" = skip ]; then
+            echo 'Publication skipped after final overlap/version check.' >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          test "$(jq -er .status "$MAINTENANCE_PLAN")" = update
+          diff -u <(jq -S . "$MAINTENANCE_PLAN") <(jq -S . "$RUNNER_TEMP/candidate/plan.json")
+          bash scripts/maintenance/apply-patch.sh "$RUNNER_TEMP/candidate/candidate.patch"
+          node scripts/maintenance/cli.mjs validate
+          git switch -c "maintenance/msal-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          git config user.name 'Sample dependency maintenance'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git commit -am 'Update direct MSAL dependencies' -m 'Co-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>'
+          node --input-type=module <<'JS'
+          import { appendFileSync, readFileSync } from 'node:fs';
+          import { overlap } from './scripts/maintenance/evidence.mjs';
+          const plan = JSON.parse(readFileSync(process.env.MAINTENANCE_PLAN));
+          const duplicate = await overlap(process.env.GITHUB_REPOSITORY, plan.files);
+          if (duplicate) appendFileSync(process.env.GITHUB_STEP_SUMMARY, `Skipped publication: PR #${duplicate} now overlaps.\n`);
+          else appendFileSync(process.env.GITHUB_OUTPUT, 'publish=true\n');
+          JS
+      - name: Mint repository-only publication token
+        if: steps.verify.outputs.publish == 'true'
+        id: app
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc
+        with:
+          client-id: ${{ vars.MAINTENANCE_APP_CLIENT_ID }}
+          private-key: ${{ secrets.MAINTENANCE_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ github.event.repository.name }}
+          permission-contents: write
+          permission-pull-requests: write
+      - name: Publish to this repository only
+        if: steps.verify.outputs.publish == 'true'
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          APP_SLUG: ${{ steps.app.outputs.app-slug }}
+          MODE: ${{ inputs.mode }}
+          FORK_APP_SLUG: ${{ vars.FORK_MAINTENANCE_APP_SLUG }}
+        run: |
+          if [ "$MODE" = upstream ]; then
+            test "$APP_SLUG" = id4s-sample-maintenance-automation
+          else
+            test -n "$FORK_APP_SLUG" && test "$APP_SLUG" = "$FORK_APP_SLUG" && test "$APP_SLUG" != id4s-sample-maintenance-automation || exit 1
+          fi
+          test "$(git remote get-url origin)" = "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY"
+          test "$(git ls-remote origin refs/heads/main | cut -f1)" = "$GITHUB_SHA"
+          branch=$(git branch --show-current)
+          gh auth setup-git
+          git push origin "HEAD:refs/heads/$branch"
+          gh pr create --repo "$GITHUB_REPOSITORY" --base main --head "$branch" \
+            --title 'Update direct MSAL dependencies' \
+            --body "Validated candidate $(git rev-parse HEAD), based on $GITHUB_SHA. [Plan, build matrix and evidence]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID). Protected live validation pending; human review required."

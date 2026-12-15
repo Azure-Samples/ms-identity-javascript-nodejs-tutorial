@@ -1,4 +1,5 @@
 const request = require('supertest');
+const { startSample, signIn } = require('../../../Common/test/offlineIdentity');
 
 jest.setTimeout(15000);
 
@@ -30,21 +31,10 @@ describe('Sanitize configuration object', () => {
 });
 
 describe('Ensure pages served', () => {
-    let app;
+    let app, client;
 
     beforeAll(async () => {
-        process.env.NODE_ENV = 'test';
-
-        const authConfig = require('./authConfig.js');
-        const main = require('./app.js');
-
-        authConfig.auth.authority = `https://login.microsoftonline.com/common`;
-        authConfig.auth.clientId = "11111111-2222-3333-4444-111111111111";
-        authConfig.auth.clientSecret = "11111111222233334444111111111111";
-
-        app = await main();
-        const SERVER_PORT = process.env.PORT || 4000;
-        app.listen(SERVER_PORT, () => console.log(`Msal Node Auth Code Sample app listening on port ${SERVER_PORT}!`));
+        ({ app, client } = await startSample(require, { name: 'Offline Reader' }));
     })
 
     it('should serve home page', async () => {
@@ -58,6 +48,15 @@ describe('Ensure pages served', () => {
         const res = await request(app)
             .get('/id');
 
-        expect(res.statusCode).not.toEqual(200);
+        expect(res.statusCode).toEqual(302);
+        expect(new URL(res.headers.location).origin).toBe('https://identity.invalid');
+    });
+
+    it('[functional] redeems the sign-in callback and renders claims for the same session', async () => {
+        const agent = request.agent(app);
+        const callback = await signIn(agent, '/signin');
+        expect(callback.headers.location).toBe('/');
+        expect(client.acquireTokenByCode).toHaveBeenCalledWith(expect.objectContaining({ code: 'offline-code' }));
+        await agent.get('/id').expect(200).expect(/Offline Reader/);
     });
 });
