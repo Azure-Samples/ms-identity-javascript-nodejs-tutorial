@@ -1,0 +1,39 @@
+name: Mockatoo sign-in
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    paths:
+      - 1-Authentication/2-sign-in-mockatoo/**
+      - .github/workflows/mockatoo.yml
+
+permissions:
+  contents: read
+
+jobs:
+  sign-in:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24.x
+      - name: Build the shared MSAL wrapper
+        run: npm ci --prefix Common/msal-node-wrapper
+      - name: Install chapter dependencies
+        run: npm ci --prefix 1-Authentication/2-sign-in-mockatoo/App
+      - name: Install Playwright browser
+        run: npx --prefix 1-Authentication/2-sign-in-mockatoo/App playwright install --with-deps chromium
+      - name: Run sign-in tests
+        run: npm run e2e --prefix 1-Authentication/2-sign-in-mockatoo/App
+        env:
+          MOCKATOO_TEST_EMAIL: ${{ secrets.MOCKATOO_TEST_EMAIL }}
+          MOCKATOO_TEST_PASSWORD: ${{ secrets.MOCKATOO_TEST_PASSWORD }}
+      - name: Note skipped credential test
+        if: env.MOCKATOO_TEST_EMAIL == '' || env.MOCKATOO_TEST_PASSWORD == ''
+        run: echo '::notice::Full sign-in test skipped because Mockatoo credentials are not configured.'
+        env:
+          MOCKATOO_TEST_EMAIL: ${{ secrets.MOCKATOO_TEST_EMAIL }}
+          MOCKATOO_TEST_PASSWORD: ${{ secrets.MOCKATOO_TEST_PASSWORD }}
