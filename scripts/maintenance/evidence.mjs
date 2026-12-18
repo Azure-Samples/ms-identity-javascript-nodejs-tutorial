@@ -28,6 +28,16 @@ export async function fetchJson(url) {
     return response.json();
 }
 
+async function manifestAt(api, path, sha, read) {
+    const blob = await read(`${api}/contents/${path}?ref=${sha}`);
+    check(blob.type === 'file' && blob.path === path && blob.encoding === 'base64' && typeof blob.content === 'string',
+        `Missing source manifest at ${sha}:${path}`);
+    const encoded = blob.content.replace(/[\r\n]/g, '');
+    const bytes = Buffer.from(encoded, 'base64');
+    check(bytes.length && bytes.toString('base64') === encoded, `Invalid source manifest encoding at ${sha}:${path}`);
+    return JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes));
+}
+
 async function release(name, selector, read) {
     check(names.includes(name), 'Unknown identity package');
     if (selector !== 'latest') version(selector);
@@ -69,16 +79,40 @@ async function release(name, selector, read) {
         typeof rel.published_at === 'string' && Number.isFinite(Date.parse(rel.published_at)) && /^[a-f0-9]{40}$/.test(commit.sha),
     `Missing stable upstream release evidence for ${name}@${v}`);
     const hasGitHead = Object.hasOwn(pkg, 'gitHead');
-    const sourceSha = hasGitHead ? pkg.gitHead : commit.sha;
+    let sourceSha = hasGitHead ? pkg.gitHead : commit.sha;
+    let sourceRef = hasGitHead ? 'npm.gitHead' : 'release-tag';
     check(typeof sourceSha === 'string' && /^[a-f0-9]{40}$/.test(sourceSha), `Invalid source SHA for ${name}@${v}`);
     const path = `lib/${slug}/package.json`;
-    const blob = await read(`${api}/contents/${path}?ref=${sourceSha}`);
-    check(blob.type === 'file' && blob.path === path && blob.encoding === 'base64' && typeof blob.content === 'string',
-        `Missing source manifest for ${name}@${v} at ${sourceSha}`);
-    const encoded = blob.content.replace(/[\r\n]/g, '');
-    const bytes = Buffer.from(encoded, 'base64');
-    check(bytes.length && bytes.toString('base64') === encoded, `Invalid source manifest encoding for ${name}@${v}`);
-    const manifest = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes));
+    let manifest = await manifestAt(api, path, sourceSha, read);
+    // MSAL tags the build input, then commits the version stamps in a post-release PR.
+    if (sourceSha === commit.sha && manifest.name === name && isDeepStrictEqual(manifest.engines, pkg.engines) &&
+        stable.test(manifest.version) && compare(manifest.version, v) < 0 && rel.target_commitish === 'dev') {
+        const until = new Date(Date.parse(rel.published_at) + 7 * 86400000).toISOString();
+        const query = new URLSearchParams({ sha: 'dev', path, since: rel.published_at, until, per_page: '100' });
+        const history = await read(`${api}/commits?${query}`);
+        check(Array.isArray(history) && history.length < 100, 'Incomplete post-release history');
+        const children = history.filter(c => c.parents?.length === 1 && c.parents[0].sha === sourceSha &&
+            /^Post-release PR \(#\d+\)(?:\n|$)/.test(c.commit?.message));
+        check(children.length === 1 && /^[a-f0-9]{40}$/.test(children[0].sha), `No unique post-release stamp for ${name}@${v}`);
+        const child = children[0].sha;
+        const diff = await read(`${api}/compare/${sourceSha}...${child}`);
+        const prefix = `lib/${slug}/`;
+        const stamps = ['package.json','CHANGELOG.md','CHANGELOG.json','src/packageMetadata.ts',`apiReview/${slug}.api.md`];
+        check(diff.status === 'ahead' && diff.ahead_by === 1 && diff.files?.length < 300 &&
+            diff.files.some(f => f.filename === path) && diff.files.every(f =>
+                !f.previous_filename && (!f.filename.startsWith(prefix) ||
+                    (f.status === 'modified' && stamps.includes(f.filename.slice(prefix.length))))),
+        `Unexpected changes in post-release stamp for ${name}@${v}`);
+        const metadata = diff.files.find(f => f.filename === `${prefix}src/packageMetadata.ts`);
+        check(metadata?.additions === 1 && metadata.deletions === 1 &&
+            isDeepStrictEqual(metadata.patch?.split('\n').filter(line => /^[+-]/.test(line)),
+                [`-export const version = "${manifest.version}";`, `+export const version = "${v}";`]),
+        `Invalid generated version stamp for ${name}@${v}`);
+        sourceSha = child;
+        sourceRef = 'post-release-stamp';
+        manifest = await manifestAt(api, path, child, read);
+        check(isDeepStrictEqual(manifest.dependencies, pkg.dependencies), `Stamped dependencies mismatch for ${name}@${v}`);
+    }
     check(manifest.name === name && manifest.version === v && isDeepStrictEqual(manifest.engines, pkg.engines),
         `Source manifest name/version/engines mismatch for ${name}@${v} at ${sourceSha}`);
     const record = { version: v, resolved: tarball, integrity: pkg.dist.integrity };
@@ -87,7 +121,7 @@ async function release(name, selector, read) {
     }
     return { name, version: v, registry: `${registry}/${encodeURIComponent(name)}/${v}`,
         release: tagUrl, publishedAt: rel.published_at, tagCommit: commit.sha,
-        sourceRef: hasGitHead ? 'npm.gitHead' : 'release-tag', source: `${source}/blob/${sourceSha}/${path}`,
+        sourceRef, source: `${source}/blob/${sourceSha}/${path}`,
         sha1: `sha1-${Buffer.from(pkg.dist.shasum, 'hex').toString('base64')}`, record };
 }
 

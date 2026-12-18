@@ -130,6 +130,33 @@ test('blocks mismatched or unavailable immutable source evidence, without fallin
     assert.equal(missing.status, 'blocked');
     assert.match(missing.reason, /missing blob/);
 });
+test('accepts a verified direct post-release version stamp, not an unrelated descendant or source edit', async () => {
+    const child = 'd'.repeat(40), parent = tagCommit('2.0.0');
+    const baseline = feed('2.0.0', (url, obj) => {
+        if (obj.tag_name) obj.target_commitish = 'dev';
+        if (url.includes('/contents/lib/msal-common/')) obj.content = content({
+            name: COMMON, version: url.endsWith(child) ? '2.0.0' : '1.0.0', engines: { node: '>=20' },
+        });
+    });
+    const read = mode => async url => {
+        if (url.includes('/commits?')) return [{ sha: child, parents: [{ sha: mode === 'wrong-parent' ? child : parent }],
+            commit: { message: 'Post-release PR (#42)' } }];
+        if (url.includes('/compare/')) return { status: 'ahead', ahead_by: 1, files: [
+            { filename: 'lib/msal-common/package.json', status: 'modified' },
+            { filename: 'lib/msal-common/src/packageMetadata.ts', status: 'modified', additions: 1, deletions: 1,
+                patch: '-export const version = "1.0.0";\n+export const version = "2.0.0";' },
+            ...(mode === 'code-change' ? [{ filename: 'lib/msal-common/src/client.ts', status: 'modified' }] : []),
+        ] };
+        return baseline(url);
+    };
+    const ok = await run(fixture(), read('stamp'));
+    assert.equal(ok.status, 'update', ok.reason);
+    const record = ok.evidence.releases[`${COMMON}@2.0.0`];
+    assert.equal(record.tagCommit, parent);
+    assert.equal(record.sourceRef, 'post-release-stamp');
+    assert.ok(record.source.includes(child));
+    for (const mode of ['wrong-parent','code-change']) assert.equal((await run(fixture(), read(mode))).status, 'blocked');
+});
 test('a different exact transitive common release requires its own upstream evidence and wrapper nested record', async () => {
     const read = feed('2.1.0', (_, obj) => { if (obj.name === NODE) obj.dependencies[COMMON] = '2.0.0'; });
     const result = await run(fixture(), read);
