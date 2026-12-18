@@ -17,9 +17,6 @@ concurrency:
   group: msal-maintenance-${{ github.repository_id }}
   cancel-in-progress: false
 
-env:
-  MAINTENANCE_PLAN: ${{ github.workspace }}/../plan.json
-
 jobs:
   candidate:
     if: >-
@@ -40,6 +37,7 @@ jobs:
           package-manager-cache: false
       - id: plan
         env:
+          MAINTENANCE_PLAN: ${{ runner.temp }}/plan.json
           GH_TOKEN: ${{ github.token }}
           PROTECTED: ${{ github.ref_protected }}
         run: |
@@ -54,6 +52,8 @@ jobs:
           echo "status=$status" >> "$GITHUB_OUTPUT"
           echo "Planner: $status at $GITHUB_SHA" >> "$GITHUB_STEP_SUMMARY"
       - if: steps.plan.outputs.status == 'update'
+        env:
+          MAINTENANCE_PLAN: ${{ runner.temp }}/plan.json
         run: |
           node scripts/maintenance/cli.mjs apply
           node scripts/maintenance/cli.mjs validate
@@ -71,7 +71,7 @@ jobs:
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: planner-evidence
-          path: ${{ env.MAINTENANCE_PLAN }}
+          path: ${{ runner.temp }}/plan.json
           if-no-files-found: warn
           retention-days: 7
 
@@ -98,9 +98,10 @@ jobs:
         with:
           name: candidate
           path: ${{ runner.temp }}/candidate
-      - run: |
+      - env:
+          MAINTENANCE_PLAN: ${{ runner.temp }}/candidate/plan.json
+        run: |
           bash scripts/maintenance/apply-patch.sh "$RUNNER_TEMP/candidate/candidate.patch"
-          cp "$RUNNER_TEMP/candidate/plan.json" "$MAINTENANCE_PLAN"
           node scripts/maintenance/cli.mjs validate
           TEST_COMMIT="$GITHUB_SHA" node .github/scripts/sample-ci.mjs
       - if: always()
@@ -132,6 +133,7 @@ jobs:
       - name: Recheck trusted base, release evidence and overlapping PRs
         id: verify
         env:
+          MAINTENANCE_PLAN: ${{ runner.temp }}/plan.json
           GH_TOKEN: ${{ github.token }}
         run: |
           test "$(git ls-remote origin refs/heads/main | cut -f1)" = "$GITHUB_SHA"
