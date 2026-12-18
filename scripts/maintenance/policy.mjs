@@ -11,14 +11,14 @@ const key = name => `node_modules/${name}`;
 export function check(value, message) {
     if (!value) throw new Error(message);
 }
-const stable = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/;
+export const stable = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/;
 export function version(v) {
     check(typeof v === 'string' && stable.test(v) && v.length < 32, `Not a stable exact version: ${v}`);
     const parts = v.split('.').map(Number);
     check(parts.every(Number.isSafeInteger), 'Version is out of bounds');
     return parts;
 }
-function compare(a, b) {
+export function compare(a, b) {
     const x = version(a), y = version(b);
     return x[0] - y[0] || x[1] - y[1] || x[2] - y[2];
 }

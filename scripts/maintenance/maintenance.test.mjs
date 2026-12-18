@@ -80,6 +80,27 @@ test('real inventory: wrapper/node+common, BFF/node, four directory links; no ta
 test('no-op uses locked version rather than treating a semver range as an exact version', async () => {
     assert.equal((await run(fixture(), feed('1.0.0'))).status, 'skip');
 });
+test('only a latest release 404 retries once with the preceding stable npm version', async () => {
+    const latest = '2.0.0', previous = '1.10.0';
+    const read = (status, missingPrevious = false) => async url => {
+        if (url.includes('/releases/tags/') && (url.endsWith(latest) || missingPrevious)) {
+            throw Object.assign(Error(`release HTTP ${status}`), { status });
+        }
+        if (url.startsWith('https://registry.npmjs.org/') && !new URL(url).pathname.slice(1).includes('/')) {
+            return { name: decodeURIComponent(new URL(url).pathname.slice(1)), 'dist-tags': { latest },
+                versions: { '1.9.9': {}, '1.99.0-beta.1': {}, '3.0.0': {}, [latest]: {}, [previous]: {} } };
+        }
+        return feed(latest)(url);
+    };
+    const result = await run(fixture(), read(404));
+    assert.equal(result.status, 'update', result.reason);
+    for (const name of [NODE, COMMON]) {
+        assert.equal(result.evidence.latest[name], previous);
+        assert.match(result.evidence.releases[`${name}@${previous}`].fallback, /2\.0\.0.*404/);
+    }
+    assert.match((await run(fixture(), read(404, true))).reason, /previous stable 1\.10\.0: release HTTP 404/);
+    assert.equal((await run(fixture(), read(403))).reason, 'release HTTP 403');
+});
 test('prefers immutable npm gitHead; falls back to the verified tag SHA only if gitHead is absent', async () => {
     const npmSha = 'c'.repeat(40);
     const read = feed('2.0.0', (_, obj) => { if (obj.name === NODE) obj.gitHead = npmSha; });

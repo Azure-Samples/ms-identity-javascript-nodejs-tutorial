@@ -1,4 +1,4 @@
-import { check, discover, names, NODE, COMMON, project, version } from './policy.mjs';
+import { check, compare, discover, names, NODE, COMMON, project, stable, version } from './policy.mjs';
 import { isDeepStrictEqual } from 'node:util';
 
 const upstream = 'AzureAD/microsoft-authentication-library-for-js';
@@ -24,7 +24,7 @@ export async function fetchJson(url) {
     } catch (error) {
         throw new Error(`Metadata unavailable: ${url} (${error.cause?.code || error.name})`);
     }
-    check(response.ok, `Metadata unavailable: ${response.status} ${url}`);
+    if (!response.ok) throw Object.assign(new Error(`Metadata unavailable: ${response.status} ${url}`), { status: response.status });
     return response.json();
 }
 
@@ -47,7 +47,24 @@ async function release(name, selector, read) {
     const tag = `${slug}-v${v}`;
     const tagUrl = `${source}/releases/tag/${tag}`;
     const api = `${github}/repos/${upstream}`;
-    const [rel, commit] = await Promise.all([read(`${api}/releases/tags/${tag}`), read(`${api}/commits/${tag}`)]);
+    let rel;
+    try {
+        rel = await read(`${api}/releases/tags/${tag}`);
+    } catch (error) {
+        if (selector !== 'latest' || error.status !== 404) throw error;
+        const index = await read(`${registry}/${encodeURIComponent(name)}`);
+        check(index.name === name && Object.hasOwn(index.versions, v) && index['dist-tags']?.latest === v,
+            `Inconsistent npm version index for ${name}@${v}`);
+        const [previous] = Object.keys(index.versions).filter(s => stable.test(s) && compare(s, v) < 0).sort((a, b) => compare(b, a));
+        check(previous, `No previous stable npm version for ${name}@${v}`);
+        const reason = `${name}@${v} has no GitHub release (404); trying previous stable ${previous}`;
+        try {
+            return { ...await release(name, previous, read), fallback: reason };
+        } catch (cause) {
+            throw new Error(`${reason}: ${cause.message}`, { cause });
+        }
+    }
+    const commit = await read(`${api}/commits/${tag}`);
     check(rel.tag_name === tag && rel.html_url === tagUrl && rel.draft === false && rel.prerelease === false &&
         typeof rel.published_at === 'string' && Number.isFinite(Date.parse(rel.published_at)) && /^[a-f0-9]{40}$/.test(commit.sha),
     `Missing stable upstream release evidence for ${name}@${v}`);
