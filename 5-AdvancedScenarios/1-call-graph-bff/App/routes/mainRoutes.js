@@ -11,8 +11,8 @@ router.post('/auth/redirect', authController.handleRedirect);
 router.get('/auth/account', authController.getAccount);
 router.get('/auth/profile', authController.getProfile);
 
-router.get('*', (req, res) => {
-    res.sendFile(path.join(__dirname, '../client/build/index.html'));
+router.get('/{*path}', (req, res) => {
+    res.sendFile(path.join(__dirname, '../client/dist/index.html'));
 });
 
 module.exports = router

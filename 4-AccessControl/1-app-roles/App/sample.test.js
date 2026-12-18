@@ -1,4 +1,5 @@
 const request = require('supertest');
+const { startSample, signIn } = require('../../../Common/test/offlineIdentity');
 
 jest.setTimeout(15000);
 
@@ -33,18 +34,7 @@ describe('Ensure pages served', () => {
     let app;
 
     beforeAll(async () => {
-        process.env.NODE_ENV = 'test';
-
-        const authConfig = require('./authConfig.js');
-        const main = require('./app.js');
-
-        authConfig.auth.authority = `https://login.microsoftonline.com/common`;
-        authConfig.auth.clientId = "11111111-2222-3333-4444-111111111111";
-        authConfig.auth.clientSecret = "11111111222233334444111111111111";
-
-        app = await main();
-        const SERVER_PORT = process.env.PORT || 4000;
-        app.listen(SERVER_PORT, () => console.log(`Msal Node Auth Code Sample app listening on port ${SERVER_PORT}!`));
+        ({ app } = await startSample(require, { roles: ['TaskUser'] }));
     })
 
     it('should serve home page', async () => {
@@ -58,6 +48,13 @@ describe('Ensure pages served', () => {
         const res = await request(app)
             .get('/id');
 
-        expect(res.statusCode).not.toEqual(200);
+        expect(res.statusCode).toEqual(302);
+    });
+
+    it('[functional] allows a TaskUser to view their list but denies the admin dashboard', async () => {
+        const agent = request.agent(app);
+        await signIn(agent, '/todolist');
+        await agent.get('/todolist').expect(200);
+        await agent.get('/dashboard').expect(403);
     });
 });

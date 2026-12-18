@@ -1,4 +1,5 @@
 # Logs
+/sample-results/
 logs
 *.log
 npm-debug.log*
